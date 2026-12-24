@@ -312,6 +312,31 @@ app.post('/api/auth/login', async (req, res) => {
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: req.user });
 });
+// Update current logged-in user's UPI ID (for auto-matching bank alerts)
+app.put('/api/auth/upi', requireAuth, async (req, res) => {
+  try {
+    const upiId = (req.body.upiId || '').toLowerCase().trim();
+    if (upiId && !/^[a-z0-9.\-_]{2,}@[a-z]{2,}$/i.test(upiId)) {
+      return res.status(400).json({ error: 'Please enter a valid UPI ID (e.g., name@oksbi).' });
+    }
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: { upiId } },
+      { new: true }
+    ).select('name email role upiId');
+    res.json({
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        upiId: user.upiId || ''
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not update UPI ID.' });
+  }
+});
 
 // List all members (Admin only for selecting target member)
 app.get('/api/members', requireAuth, requireAdmin, async (req, res) => {
