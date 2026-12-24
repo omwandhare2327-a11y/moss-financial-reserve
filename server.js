@@ -122,7 +122,7 @@ function calculateStats(transactions, loans, allUsers = []) {
     }
   }
 
-  // Apply pro-rata loans: interest earned by lenders & remaining debt on borrowers
+  // Apply pro-rata loans: move paid interest from borrower balance -> lender net balance
   const enrichedLoans = [];
   for (const loan of loans) {
     if (loan.status === 'cancelled') continue;
@@ -132,16 +132,26 @@ function calculateStats(transactions, loans, allUsers = []) {
     const unpaidInterest = Number(Math.max(0, interest - loan.interestPaid).toFixed(2));
 
     const bId = loan.borrower?._id ? loan.borrower._id.toString() : loan.borrower.toString();
-    if (membersMap[bId] && loan.status === 'active') {
-      membersMap[bId].extraDebt += remainingExtra;
-      membersMap[bId].interestDue += unpaidInterest;
-      membersMap[bId].monthsElapsed = Math.max(membersMap[bId].monthsElapsed, months);
+    if (membersMap[bId]) {
+      // Deduct paid interest from borrower's savings/net balance (it's a fee paid to lenders, not savings)
+      const paidInt = Number((loan.interestPaid || 0).toFixed(2));
+      membersMap[bId].totalSaved -= paidInt;
+      membersMap[bId].netBalance -= paidInt;
+
+      if (loan.status === 'active') {
+        membersMap[bId].extraDebt += remainingExtra;
+        membersMap[bId].interestDue += unpaidInterest;
+        membersMap[bId].monthsElapsed = Math.max(membersMap[bId].monthsElapsed, months);
+      }
     }
 
     for (const lender of loan.lenders || []) {
       const lId = lender.user?._id ? lender.user._id.toString() : lender.user.toString();
       if (membersMap[lId]) {
-        membersMap[lId].interestEarned += Number((lender.interestReceived || 0).toFixed(2));
+        const earned = Number((lender.interestReceived || 0).toFixed(2));
+        membersMap[lId].interestEarned += earned;
+        // Credit earned interest directly into lender's net balance
+        membersMap[lId].netBalance += earned;
       }
     }
 
