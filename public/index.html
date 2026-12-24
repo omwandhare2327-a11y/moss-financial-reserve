@@ -105,6 +105,22 @@
         </div>
       </section>
 
+      <!-- Dedicated Group Bank Account QR Code -->
+      <section id="qrSection" class="hidden bg-white rounded-xl p-5 shadow-sm border border-emerald-100">
+        <div class="flex flex-col sm:flex-row items-center gap-5">
+          <img id="qrImage" alt="Moss Financial Reserve UPI QR Code" class="w-40 h-40 rounded-lg border border-slate-200 p-1 bg-white" />
+          <div class="space-y-2 text-center sm:text-left">
+            <h2 class="text-base font-bold text-moss-800">Scan to Deposit into Group Reserve</h2>
+            <p class="text-xs text-slate-600">UPI ID: <span id="qrUpiText" class="font-semibold text-moss-700"></span></p>
+            <div class="flex items-center justify-center sm:justify-start gap-2 pt-1">
+              <input id="qrAmount" type="number" min="1" step="1" placeholder="Optional ₹ amount" class="border border-slate-300 rounded-lg px-3 py-1.5 text-xs w-36 focus:outline-none focus:ring-2 focus:ring-moss-600" />
+              <button id="updateQrBtn" type="button" class="bg-moss-700 hover:bg-moss-800 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition">Update QR</button>
+            </div>
+            <p class="text-[11px] text-slate-400">Payments to this dedicated account are verified via bank credit alerts.</p>
+          </div>
+        </div>
+      </section>
+
       <!-- Admin-only Notice for Normal Members -->
       <section id="memberReadOnlyBanner" class="hidden bg-amber-50 border border-amber-200 text-amber-800 rounded-xl px-4 py-3 text-sm">
         <strong>View-Only Mode:</strong> Only the Admin can record or cancel transactions to protect group history from tampering.
@@ -238,6 +254,7 @@
     let currentUser = null;
     let authMode = 'login';
     let allTransactions = [];
+    let reserveConfig = { upiId: '', accountName: 'Moss Financial Reserve' };
 
     const inr = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -285,6 +302,34 @@
       }
       return data;
     }
+
+    function renderQrImage(amount) {
+      if (!reserveConfig.upiId) return;
+      const params = new URLSearchParams({
+        pa: reserveConfig.upiId,
+        pn: reserveConfig.accountName,
+        cu: 'INR'
+      });
+      if (amount && Number(amount) > 0) params.set('am', Number(amount).toFixed(2));
+      const upiUrl = `upi://pay?${params.toString()}`;
+      document.getElementById('qrImage').src =
+        `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(upiUrl)}`;
+    }
+
+    async function loadQrCode() {
+      try {
+        reserveConfig = await apiFetch('/api/config');
+        if (reserveConfig.upiId) {
+          document.getElementById('qrUpiText').textContent = reserveConfig.upiId;
+          document.getElementById('qrSection').classList.remove('hidden');
+          renderQrImage();
+        }
+      } catch {}
+    }
+
+    document.getElementById('updateQrBtn').addEventListener('click', () => {
+      renderQrImage(document.getElementById('qrAmount').value);
+    });
 
     document.getElementById('authForm').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -345,6 +390,7 @@
 
       setDefaultDateTime();
       await loadDashboard();
+      await loadQrCode();
     }
 
     async function loadDashboard() {

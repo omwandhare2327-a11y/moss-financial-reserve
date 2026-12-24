@@ -227,6 +227,14 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Public config for Deposit QR Code (reads from Render Environment Variables)
+app.get('/api/config', requireAuth, (req, res) => {
+  res.json({
+    upiId: process.env.RESERVE_UPI_ID || '',
+    accountName: process.env.RESERVE_ACCOUNT_NAME || 'Moss Financial Reserve'
+  });
+});
+
 // Sign Up (always forced as 'member')
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -405,7 +413,6 @@ app.post('/api/transactions', requireAuth, requireAdmin, async (req, res) => {
         const lenders = eligibleLenders.map((l, idx) => {
           const share = l.netBalance / totalSurplus;
           let amt = Number((extraNeeded * share).toFixed(2));
-          // Fix penny rounding on last lender
           if (idx === eligibleLenders.length - 1) {
             amt = Number((extraNeeded - allocatedSum).toFixed(2));
           }
@@ -451,7 +458,6 @@ app.post('/api/transactions', requireAuth, requireAdmin, async (req, res) => {
     for (const loan of activeLoans) {
       if (remainingPayment <= 0) break;
 
-      // Priority 1: Repay Extra Principal first
       const principalDue = Number(Math.max(0, loan.extraAmount - loan.extraRepaid).toFixed(2));
       if (principalDue > 0 && remainingPayment > 0) {
         const payPrincipal = Number(Math.min(remainingPayment, principalDue).toFixed(2));
@@ -468,7 +474,6 @@ app.post('/api/transactions', requireAuth, requireAdmin, async (req, res) => {
         repaymentNotes.push(`Extra Principal ₹${payPrincipal}`);
       }
 
-      // Priority 2: Repay Ratio-wise Interest ONLY after Extra Principal is cleared
       const stillPrincipalDue = Number(Math.max(0, loan.extraAmount - loan.extraRepaid).toFixed(2));
       if (stillPrincipalDue === 0 && remainingPayment > 0) {
         const { interest } = computeCompoundInterest(loan.extraAmount, loan.borrowedAt);
@@ -520,6 +525,110 @@ app.post('/api/transactions', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
+// Automated Bank Email Alert Sync (called by Google Apps Script)
+app.post('/api/sync/bank-email', async (req, res) => {
+  try {
+    const secret = req.headers['x-sync-secret'];
+    if (!process.env.SYNC_SECRET || secret !== process.env.SYNC_SECRET) {
+      return res.status(401).json({ error: 'Invalid sync secret.' });
+    }
+
+    const { amount, senderUpi, senderName, referenceId, emailDate } = req.body;
+    const numericAmount = Number(amount);
+    if (!numericAmount || numericAmount <= 0) {
+      return res.status(400).json({ error: 'Invalid amount.' });
+    }
+
+    // Prevent duplicate entries if the same email is scanned twice
+    const refTag = referenceId ? `[REF:${referenceId}]` : '';
+    if (refTag) {
+      const duplicate = await Transaction.findOne({ note: { $regex: refTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),$options: 'i' } });
+      if (duplicate) {
+        return res.json({ status: 'skipped', reason: 'Duplicate reference ID' });
+      }
+    }
+
+    // Match member by UPI ID first, then by name (case-insensitive)
+    let member = null;
+    if (senderUpi) {
+      member = await User.findOne({ upiId: senderUpi.toLowerCase().trim() });
+    }
+    if (!member && senderName) {
+      member = await User.findOne({ name: new RegExp(`^${senderName.trim()}$`, 'i') });
+    }
+    if (!member) {
+      return res.status(200).json({ status: 'unmatched', reason: 'No member matched sender UPI/name' });
+    }
+
+    // Run waterfall repayment: Extra Principal -> Interest -> Own Money
+    const activeLoans = await Loan.find({ borrower: member._id, status: 'active' }).sort({ borrowedAt: 1 });
+    let remainingPayment = numericAmount;
+    const notes = [];
+
+    for (const loan of activeLoans) {
+      if (remainingPayment <= 0) break;
+
+      const principalDue = Number(Math.max(0, loan.extraAmount - loan.extraRepaid).toFixed(2));
+      if (principalDue > 0 && remainingPayment > 0) {
+        const payPrincipal = Number(Math.min(remainingPayment, principalDue).toFixed(2));
+        loan.extraRepaid = Number((loan.extraRepaid + payPrincipal).toFixed(2));
+        remainingPayment = Number((remainingPayment - payPrincipal).toFixed(2));
+
+        let dist = 0;
+        loan.lenders.forEach((lender, idx) => {
+          let part = Number((payPrincipal * lender.share).toFixed(2));
+          if (idx === loan.lenders.length - 1) part = Number((payPrincipal - dist).toFixed(2));
+          dist += part;
+          lender.repaidPrincipal = Number(((lender.repaidPrincipal || 0) + part).toFixed(2));
+        });
+        notes.push(`Extra Principal ₹${payPrincipal}`);
+      }
+
+      if (Number(Math.max(0, loan.extraAmount - loan.extraRepaid).toFixed(2)) === 0 && remainingPayment > 0) {
+        const { interest } = computeCompoundInterest(loan.extraAmount, loan.borrowedAt);
+        const interestDue = Number(Math.max(0, interest - loan.interestPaid).toFixed(2));
+        if (interestDue > 0) {
+          const payInterest = Number(Math.min(remainingPayment, interestDue).toFixed(2));
+          loan.interestPaid = Number((loan.interestPaid + payInterest).toFixed(2));
+          remainingPayment = Number((remainingPayment - payInterest).toFixed(2));
+
+          let distInt = 0;
+          loan.lenders.forEach((lender, idx) => {
+            let part = Number((payInterest * lender.share).toFixed(2));
+            if (idx === loan.lenders.length - 1) part = Number((payInterest - distInt).toFixed(2));
+            distInt += part;
+            lender.interestReceived = Number(((lender.interestReceived || 0) + part).toFixed(2));
+          });
+          notes.push(`Interest ₹${payInterest}`);
+        }
+        if (Number(Math.max(0, interest - loan.interestPaid).toFixed(2)) === 0) {
+          loan.status = 'settled';
+        }
+      }
+      await loan.save();
+    }
+
+    if (notes.length > 0 && remainingPayment > 0) {
+      notes.push(`Own/Savings ₹${remainingPayment}`);
+    }
+
+    const tx = await Transaction.create({
+      user: member._id,
+      type: 'deposit',
+      amount: numericAmount,
+      note: `Auto-Sync UPI ${refTag} ${notes.length ? '— Repaid: ' + notes.join(', ') : ''}`.trim(),
+      date: emailDate ? new Date(emailDate) : new Date(),
+      status: 'active',
+      source: 'bank_email_sync'
+    });
+
+    res.status(201).json({ status: 'synced', transactionId: tx._id, member: member.name });
+  } catch (err) {
+    console.error('Bank sync error:', err.message);
+    res.status(500).json({ error: 'Sync failed.' });
+  }
+});
+
 // Soft-delete / cancel a transaction (ADMIN ONLY — preserves audit trail)
 app.delete('/api/transactions/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
@@ -535,7 +644,6 @@ app.delete('/api/transactions/:id', requireAuth, requireAdmin, async (req, res) 
     tx.cancelledBy = req.user.id;
     await tx.save();
 
-    // Also cancel linked pro-rata loan if it was a withdrawal
     await Loan.updateMany({ transaction: tx._id }, { $set: { status: 'cancelled' } });
 
     res.json({ cancelled: true, transaction: tx });
