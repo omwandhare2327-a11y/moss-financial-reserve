@@ -24,6 +24,31 @@ const transactionSchema = new mongoose.Schema({
   date: {
     type: Date,
     default: Date.now
+  },
+  status: {
+    type: String,
+    enum: ['active', 'cancelled'],
+    default: 'active'
+  },
+  cancelledAt: {
+    type: Date,
+    default: null
+  },
+  cancelledBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  source: {
+    type: String,
+    enum: ['manual', 'bank_alert', 'system'],
+    default: 'manual'
+  },
+  utr: {
+    type: String,
+    trim: true,
+    sparse: true,
+    unique: true
   }
 }, { timestamps: true });
 

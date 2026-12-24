@@ -21,6 +21,12 @@ const userSchema = new mongoose.Schema({
     type: String,
     enum: ['member', 'admin'],
     default: 'member'
+  },
+  upiId: {
+    type: String,
+    trim: true,
+    lowercase: true,
+    default: ''
   }
 }, { timestamps: true });
 

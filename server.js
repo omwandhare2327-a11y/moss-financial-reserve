@@ -21,18 +21,36 @@ mongoose.connect(process.env.MONGO_URI)
   .then(() => console.log('MongoDB Atlas connected!'))
   .catch((err) => console.error('MongoDB connection error:', err.message));
 
-// Middleware to protect private routes
-function requireAuth(req, res, next) {
+// Middleware: Verify JWT + fetch latest role from MongoDB
+async function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Please log in first.' });
 
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.id).select('name email role upiId');
+    if (!user) return res.status(401).json({ error: 'User no longer exists.' });
+
+    req.user = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      upiId: user.upiId || ''
+    };
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired session.' });
   }
+}
+
+// Middleware: Admin-only lock
+function requireAdmin(req, res, next) {
+  if (req.user && req.user.role === 'admin') {
+    return next();
+  }
+  return res.status(403).json({ error: 'Admin access required. Only the Admin can perform this action.' });
 }
 
 // Health check
@@ -44,10 +62,10 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Sign Up (Register a new member)
+// Sign Up (always forced as 'member')
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password, upiId } = req.body;
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required.' });
     }
@@ -64,7 +82,9 @@ app.post('/api/auth/register', async (req, res) => {
     const user = await User.create({
       name: name.trim(),
       email: email.toLowerCase().trim(),
-      password: hashedPassword
+      password: hashedPassword,
+      role: 'member', // Always locked to member
+      upiId: upiId ? upiId.toLowerCase().trim() : ''
     });
 
     const token = jwt.sign(
@@ -75,7 +95,7 @@ app.post('/api/auth/register', async (req, res) => {
 
     res.status(201).json({
       token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role }
+      user: { id: user._id, name: user.name, email: user.email, role: user.role, upiId: user.upiId }
     });
   } catch (err) {
     res.status(500).json({ error: 'Could not create account.' });
@@ -108,7 +128,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     res.json({
       token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role }
+      user: { id: user._id, name: user.name, email: user.email, role: user.role, upiId: user.upiId || '' }
     });
   } catch (err) {
     res.status(500).json({ error: 'Login failed.' });
@@ -119,12 +139,13 @@ app.post('/api/auth/login', async (req, res) => {
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: req.user });
 });
-// Helper: Calculate 5% monthly compound interest on overdraft
+
+// Helper: Calculate 5% monthly compound interest on overdraft (only active transactions)
 function calculateMemberStats(transactions) {
   const membersMap = {};
 
-  // Sort oldest -> newest to track exact moment a member goes negative
-  const sorted = [...transactions].sort((a, b) => new Date(a.date) - new Date(b.date));
+  const activeTx = transactions.filter((tx) => tx.status !== 'cancelled');
+  const sorted = [...activeTx].sort((a, b) => new Date(a.date) - new Date(b.date));
 
   for (const tx of sorted) {
     const uid = tx.user._id.toString();
@@ -166,7 +187,7 @@ function calculateMemberStats(transactions) {
 
   const now = Date.now();
   const members = Object.values(membersMap).map((m) => {
-   if (m.netBalance < 0 && m.overdraftStart) {
+    if (m.netBalance < 0 && m.overdraftStart) {
       const principal = Math.abs(m.netBalance);
       const msElapsed = Math.max(0, now - new Date(m.overdraftStart).getTime());
       const daysElapsed = msElapsed / (1000 * 60 * 60 * 24);
@@ -177,7 +198,7 @@ function calculateMemberStats(transactions) {
       m.monthsElapsed = monthsToCharge;
       m.interestDue = Number((payable - principal).toFixed(2));
       m.totalPayable = Number(payable.toFixed(2));
-    } 
+    }
 
     m.totalSaved = Number(m.totalSaved.toFixed(2));
     m.totalWithdrawn = Number(m.totalWithdrawn.toFixed(2));
@@ -205,11 +226,12 @@ function calculateMemberStats(transactions) {
   };
 }
 
-// Get full dashboard (totals, member standings, and reading log)
+// Get full dashboard (totals, member standings, and full audit log)
 app.get('/api/dashboard', requireAuth, async (req, res) => {
   try {
     const transactions = await Transaction.find()
       .populate('user', 'name email role')
+      .populate('cancelledBy', 'name email')
       .sort({ date: -1 });
 
     const stats = calculateMemberStats(transactions);
@@ -219,10 +241,10 @@ app.get('/api/dashboard', requireAuth, async (req, res) => {
   }
 });
 
-// Add a deposit or withdrawal
-app.post('/api/transactions', requireAuth, async (req, res) => {
+// Add a deposit or withdrawal (ADMIN ONLY so no member can fake entries)
+app.post('/api/transactions', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const { type, amount, note, date } = req.body;
+    const { type, amount, note, date, userId } = req.body;
     const numericAmount = Number(amount);
 
     if (!['deposit', 'withdraw'].includes(type)) {
@@ -232,12 +254,20 @@ app.post('/api/transactions', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'Amount must be greater than 0.' });
     }
 
+    const targetUserId = userId || req.user.id;
+    const targetUser = await User.findById(targetUserId);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'Member not found.' });
+    }
+
     const tx = await Transaction.create({
-      user: req.user.id,
+      user: targetUser._id,
       type,
       amount: numericAmount,
       note: note ? note.trim() : '',
-      date: date ? new Date(date) : new Date()
+      date: date ? new Date(date) : new Date(),
+      status: 'active',
+      source: 'manual'
     });
 
     const populated = await tx.populate('user', 'name email role');
@@ -247,22 +277,27 @@ app.post('/api/transactions', requireAuth, async (req, res) => {
   }
 });
 
-// Delete a transaction (own entry or admin)
-app.delete('/api/transactions/:id', requireAuth, async (req, res) => {
+// Soft-delete / cancel a transaction (ADMIN ONLY — preserves audit trail)
+app.delete('/api/transactions/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
     const tx = await Transaction.findById(req.params.id);
     if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
 
-    if (tx.user.toString() !== req.user.id && req.user.role !== 'admin') {
-      return res.status(403).json({ error: 'You can only delete your own entries.' });
+    if (tx.status === 'cancelled') {
+      return res.status(400).json({ error: 'Transaction is already cancelled.' });
     }
 
-    await tx.deleteOne();
-    res.json({ deleted: true });
+    tx.status = 'cancelled';
+    tx.cancelledAt = new Date();
+    tx.cancelledBy = req.user.id;
+    await tx.save();
+
+    res.json({ cancelled: true, transaction: tx });
   } catch (err) {
-    res.status(500).json({ error: 'Could not delete transaction.' });
+    res.status(500).json({ error: 'Could not cancel transaction.' });
   }
 });
+
 app.listen(PORT, () => {
   console.log(`Server running at http://localhost:${PORT}`);
 });
